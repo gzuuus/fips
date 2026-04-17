@@ -18,6 +18,7 @@ if _TESTING_DIR not in sys.path:
 
 from lib.log_analysis import (  # noqa: E402
     AnalysisResult,
+    analyze_text,
     analyze_logs,
     strip_ansi,
 )
@@ -25,7 +26,49 @@ from lib.log_analysis import (  # noqa: E402
 log = logging.getLogger(__name__)
 
 # Re-export for existing callers
-__all__ = ["AnalysisResult", "analyze_logs", "collect_logs", "write_sim_metadata"]
+__all__ = [
+    "AnalysisResult",
+    "analyze_logs",
+    "collect_logs",
+    "write_per_node_analysis",
+    "write_sim_metadata",
+]
+
+
+def write_per_node_analysis(output_dir: str, logs: dict[str, str]):
+    """Write per-node visibility metrics derived from collected logs."""
+    path = os.path.join(output_dir, "analysis-per-node.txt")
+    lines = [
+        "=== Per-Node Log Analysis ===",
+        "",
+        "source | triggers | initiated | succeeded | bloom_miss | backoff | dedup | timeout | parent_switches | peer_removals | handshake_timeouts | warnings | errors",
+        "------ | -------- | --------- | --------- | ---------- | ------- | ----- | ------- | --------------- | ------------- | ------------------ | -------- | ------",
+    ]
+
+    for source in sorted(logs):
+        result = analyze_text(logs[source], source)
+        lines.append(
+            " | ".join(
+                [
+                    source,
+                    str(len(result.discovery_trigger)),
+                    str(len(result.discovery_initiated)),
+                    str(len(result.discovery_succeeded)),
+                    str(len(result.discovery_bloom_miss)),
+                    str(len(result.discovery_backoff)),
+                    str(len(result.discovery_dedup)),
+                    str(len(result.discovery_timeout)),
+                    str(len(result.parent_switches)),
+                    str(len(result.peer_removals)),
+                    str(len(result.handshake_timeouts)),
+                    str(len(result.warnings)),
+                    str(len(result.errors)),
+                ]
+            )
+        )
+
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def collect_logs(container_names: list[str], output_dir: str) -> dict[str, str]:

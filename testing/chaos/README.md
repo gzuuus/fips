@@ -264,6 +264,108 @@ Results written to `sim-results/` (configurable via
 
 Exit code 0 on success, 2 if panics detected.
 
+## Research-Focused Emulation Plan
+
+This repository's stochastic harness can now be used for a compact research
+campaign derived from the deterministic results in
+[`docs/research/deterministic-bloom-routing-findings.md`](../../docs/research/deterministic-bloom-routing-findings.md:207).
+The goal of this first campaign is not full deanonymization proof, but to
+measure how often the validated primitives create extra control-plane
+visibility and cleaner topology-inference conditions.
+
+### Deterministic prerequisites now validated
+
+The following mechanism families are already supported by deterministic tests:
+
+- Bloom attraction and suppression in
+  [`test_routing_false_positive_bloom_attraction()`](../../src/node/tests/routing.rs:485)
+  and [`test_routing_false_negative_bloom_suppression()`](../../src/node/tests/routing.rs:552)
+- identity-cache-gated recovery divergence in
+  [`test_coords_required_recovery_depends_on_identity_cache()`](../../src/node/tests/session.rs:979)
+  and [`test_path_broken_recovery_depends_on_identity_cache()`](../../src/node/tests/session.rs:1051)
+- convergent discovery ownership in
+  [`test_response_reverse_path_ownership_overrides_originator_acceptance()`](../../src/node/tests/discovery.rs:167)
+  and [`test_convergent_request_race_sets_reverse_path_owner_and_suppresses_losing_response()`](../../src/node/tests/discovery.rs:626)
+- composed Bloom-suppression-plus-failure recovery divergence in
+  [`test_bloom_suppression_then_path_broken_drives_identity_gated_discovery_outcomes()`](../../src/node/tests/session.rs:1156)
+
+That means the emulation phase should focus on **measurement**, not on looking
+for entirely new deterministic exploit components.
+
+### Phase 1: compact measurement campaign
+
+Run three small scenario families before any larger chaos sweep.
+
+| Family | Suggested base | Nodes | Duration | Purpose |
+| ------ | -------------- | ----- | -------- | ------- |
+| Baseline control | [`smoke-10.yaml`](scenarios/smoke-10.yaml) | 10 | 30-60s | Establish normal convergence, route stability, and control-plane background |
+| Recovery visibility | [`tcp-mesh.yaml`](scenarios/tcp-mesh.yaml) or [`ethernet-mesh.yaml`](scenarios/ethernet-mesh.yaml) | 6 | 90-120s | Observe route changes, retries, and recovery after controlled impairment |
+| Churn sensitivity | [`maelstrom.yaml`](scenarios/maelstrom.yaml) or [`maelstrom-sparse.yaml`](scenarios/maelstrom-sparse.yaml) | 20-50 | 180-300s | Measure how often hidden state and topology dynamics expose extra inference signal |
+
+Keep this phase intentionally small. The objective is to produce a first table
+of visibility-oriented metrics that can justify a later larger run.
+
+### Recommended research questions for emulation
+
+1. How often does a route disturbance become **discovery-visible** versus
+   **discovery-silent**?
+2. How often do post-failure outcomes diverge across otherwise similar nodes?
+3. How stable are path choices before and after impairment or churn?
+4. How often do repeated disturbances make specific branches or relays appear
+   disproportionately often in logs?
+5. Under churn, do some nodes systematically observe more recovery and
+   rediscovery events than others?
+
+### Minimal metrics to extract
+
+For each run, extract at least:
+
+- number of route failures / recovery signals per node
+- number of discovery attempts per node
+- number of discovery successes versus Bloom misses
+- parent changes and route shifts per node
+- count of repeated appearances of the same intermediate nodes in recovery or
+  discovery-adjacent logs
+- convergence time after flap or churn event
+- any asymmetry between otherwise comparable nodes or branches
+
+The key derived metric is:
+
+> **observer advantage after perturbation** = how much more often a node or
+> coalition appears on relevant control-plane events after impairment than in
+> the baseline run.
+
+### Suggested execution order
+
+1. Run one baseline scenario with no extra stressors.
+2. Run one mesh scenario with moderate impairment and no churn.
+3. Run the same mesh scenario across multiple seeds.
+4. Add limited churn.
+5. Compare per-node event counts and route-change concentration across runs.
+
+### What to look for in logs
+
+Search for evidence connected to the validated deterministic mechanisms:
+
+- repeated route rediscovery or Bloom-miss style failures after path changes
+- nodes that repeatedly become repair bottlenecks
+- asymmetric recovery outcomes after similar failures
+- branch-specific persistence after competing path events
+- parent-switch clusters that expose likely subtree boundaries
+
+### Suggested stopping rule for this phase
+
+This compact campaign is complete once you can produce a short result matrix
+with:
+
+- 3-5 scenario/seed combinations
+- per-node recovery/discovery event counts
+- at least one comparison of baseline versus impaired visibility
+- at least one example where disturbance produces uneven observation surface
+
+Once that exists, the project is ready to move from “mechanism validation” to
+“measured topology-inference advantage” as framed in [`research.md`](../../research.md:459).
+
 ## Creating Custom Scenarios
 
 1. Copy an existing scenario from `scenarios/`.

@@ -17,7 +17,7 @@ topology:
   params:
     p: 0.3
   ensure_connected: true
-  subnet: "172.20.0.0/16"
+  subnet: "172.24.0.0/16"
   ip_start: 10
   transport_mix:
     udp: 0.8

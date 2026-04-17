@@ -1,0 +1,83 @@
+# Focused H6 isolation run: emphasize suppression without broader recovery entanglement.
+#
+# Design:
+# - Reuse the strongest clustered placement family.
+# - Keep link flaps and node churn disabled.
+# - Increase benign path ambiguity via peer churn and netem mutation so selective false
+#   negatives / suppression effects can be studied with less interference from outright
+#   failures and repair storms.
+# - Intended coalition nodes: n04, n05, n06.
+
+scenario:
+  name: "placement-clustered-h6-suppression"
+  seed: 141
+  duration_secs: 300
+
+topology:
+  algorithm: explicit
+  num_nodes: 12
+  default_transport: udp
+  params:
+    adjacency:
+      - [n01, n02]
+      - [n01, n03]
+      - [n01, n10]
+      - [n02, n04]
+      - [n02, n05]
+      - [n02, n06]
+      - [n03, n07]
+      - [n07, n08]
+      - [n08, n09]
+      - [n10, n11]
+      - [n10, n12]
+  subnet: "172.31.16.0/24"
+  ip_start: 10
+
+netem:
+  enabled: true
+  default_policy:
+    delay_ms: [8, 25]
+    jitter_ms: [1, 6]
+    loss_pct: [0, 2]
+  mutation:
+    interval_secs: { min: 18, max: 30 }
+    fraction: 0.42
+    policies:
+      normal:
+        delay_ms: [8, 20]
+        loss_pct: [0, 1]
+      degraded:
+        delay_ms: [55, 110]
+        jitter_ms: [6, 18]
+        loss_pct: [2, 6]
+
+link_flaps:
+  enabled: false
+
+traffic:
+  enabled: true
+  max_concurrent: 7
+  interval_secs: { min: 4, max: 11 }
+  duration_secs: { min: 6, max: 22 }
+  parallel_streams: 4
+
+peer_churn:
+  enabled: true
+  interval_secs: { min: 7, max: 11 }
+  ephemeral_fraction: 0.35
+
+node_churn:
+  enabled: false
+
+bandwidth:
+  enabled: true
+  tiers_mbps: [5, 20, 100]
+
+logging:
+  rust_log: "debug"
+  output_dir: "./sim-results"
+
+fips_overrides:
+  node:
+    cache:
+      coord_ttl_secs: 10

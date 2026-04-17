@@ -1,0 +1,95 @@
+# Placement study: 3-node coalition concentrated in one branch.
+#
+# Goal:
+# - Hold attacker count constant while clustering observer nodes near the same
+#   subtree to test whether local concentration underperforms branch diversity.
+# - Intended coalition nodes: n04, n05, n06.
+#
+# Topology sketch:
+#
+#                n01
+#          ______|______
+#         /      |      \
+#       n02     n03     n10
+#      / | \    / \     / \
+#    n04 n05 n06 n07   n11 n12
+#                 \
+#                 n08
+#                  \
+#                  n09
+
+scenario:
+  name: "placement-clustered"
+  seed: 101
+  duration_secs: 240
+
+topology:
+  algorithm: explicit
+  num_nodes: 12
+  default_transport: udp
+  params:
+    adjacency:
+      - [n01, n02]
+      - [n01, n03]
+      - [n01, n10]
+      - [n02, n04]
+      - [n02, n05]
+      - [n02, n06]
+      - [n03, n07]
+      - [n07, n08]
+      - [n08, n09]
+      - [n10, n11]
+      - [n10, n12]
+  subnet: "172.31.10.0/24"
+  ip_start: 10
+
+netem:
+  enabled: true
+  default_policy:
+    delay_ms: [8, 25]
+    jitter_ms: [1, 6]
+    loss_pct: [0, 2]
+  mutation:
+    interval_secs: { min: 25, max: 45 }
+    fraction: 0.35
+    policies:
+      normal:
+        delay_ms: [8, 20]
+        loss_pct: [0, 1]
+      degraded:
+        delay_ms: [60, 120]
+        jitter_ms: [8, 20]
+        loss_pct: [3, 8]
+
+link_flaps:
+  enabled: true
+  interval_secs: { min: 30, max: 55 }
+  max_down_links: 2
+  down_duration_secs: { min: 10, max: 22 }
+  protect_connectivity: true
+
+traffic:
+  enabled: true
+  max_concurrent: 6
+  interval_secs: { min: 5, max: 18 }
+  duration_secs: { min: 5, max: 25 }
+  parallel_streams: 3
+
+peer_churn:
+  enabled: true
+  interval_secs: { min: 10, max: 16 }
+  ephemeral_fraction: 0.25
+
+bandwidth:
+  enabled: true
+  tiers_mbps: [5, 20, 100]
+
+logging:
+  rust_log: "debug"
+  output_dir: "./sim-results"
+
+fips_overrides:
+  node:
+    cache:
+      coord_ttl_secs: 10
+

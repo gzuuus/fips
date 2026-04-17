@@ -1,0 +1,93 @@
+# Recovery-amplification study for unfinished H5/H6/H7 work.
+#
+# Goal:
+# - Start from the strongest current placement family (clustered coalition)
+#   and deliberately increase recovery pressure.
+# - Add node churn on top of link flaps, netem mutation, and peer churn so
+#   more discovery/retry/repair paths are exercised.
+# - Use this as the next run to test whether controlled failure reveals more
+#   structure than the plain placement scenario.
+# - Intended coalition nodes: n04, n05, n06.
+
+scenario:
+  name: "placement-clustered-recovery"
+  seed: 121
+  duration_secs: 300
+
+topology:
+  algorithm: explicit
+  num_nodes: 12
+  default_transport: udp
+  params:
+    adjacency:
+      - [n01, n02]
+      - [n01, n03]
+      - [n01, n10]
+      - [n02, n04]
+      - [n02, n05]
+      - [n02, n06]
+      - [n03, n07]
+      - [n07, n08]
+      - [n08, n09]
+      - [n10, n11]
+      - [n10, n12]
+  subnet: "172.31.14.0/24"
+  ip_start: 10
+
+netem:
+  enabled: true
+  default_policy:
+    delay_ms: [8, 25]
+    jitter_ms: [1, 6]
+    loss_pct: [0, 2]
+  mutation:
+    interval_secs: { min: 18, max: 35 }
+    fraction: 0.45
+    policies:
+      normal:
+        delay_ms: [8, 20]
+        loss_pct: [0, 1]
+      degraded:
+        delay_ms: [70, 140]
+        jitter_ms: [10, 24]
+        loss_pct: [4, 10]
+
+link_flaps:
+  enabled: true
+  interval_secs: { min: 20, max: 38 }
+  max_down_links: 2
+  down_duration_secs: { min: 12, max: 26 }
+  protect_connectivity: true
+
+traffic:
+  enabled: true
+  max_concurrent: 7
+  interval_secs: { min: 4, max: 12 }
+  duration_secs: { min: 6, max: 26 }
+  parallel_streams: 4
+
+node_churn:
+  enabled: true
+  interval_secs: { min: 45, max: 80 }
+  max_down_nodes: 1
+  down_duration_secs: { min: 16, max: 35 }
+  protect_connectivity: true
+
+peer_churn:
+  enabled: true
+  interval_secs: { min: 9, max: 14 }
+  ephemeral_fraction: 0.25
+
+bandwidth:
+  enabled: true
+  tiers_mbps: [5, 20, 100]
+
+logging:
+  rust_log: "debug"
+  output_dir: "./sim-results"
+
+fips_overrides:
+  node:
+    cache:
+      coord_ttl_secs: 10
+

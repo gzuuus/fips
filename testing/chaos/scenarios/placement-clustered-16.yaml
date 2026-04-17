@@ -1,0 +1,99 @@
+# Scale-up study: 3-node coalition in a larger explicit topology.
+#
+# Goal:
+# - Preserve the strongest current attacker shape (clustered placement)
+#   while increasing the topology beyond 12 nodes.
+# - Use this as the clean size-variation run to test whether the current
+#   topology-inference signal survives in a larger tree.
+# - Intended coalition nodes: n05, n06, n13.
+#
+# Topology sketch:
+#
+#                    n01
+#          ___________|____________
+#         /           |            \
+#       n02          n03           n04
+#      / | \        / | \         / | \
+#    n05 n06 n07  n08 n09 n10   n11 n12 n13
+#     |    |                      |        |
+#    n14  n15                    n16      
+
+scenario:
+  name: "placement-clustered-16"
+  seed: 111
+  duration_secs: 300
+
+topology:
+  algorithm: explicit
+  num_nodes: 16
+  default_transport: udp
+  params:
+    adjacency:
+      - [n01, n02]
+      - [n01, n03]
+      - [n01, n04]
+      - [n02, n05]
+      - [n02, n06]
+      - [n02, n07]
+      - [n03, n08]
+      - [n03, n09]
+      - [n03, n10]
+      - [n04, n11]
+      - [n04, n12]
+      - [n04, n13]
+      - [n05, n14]
+      - [n06, n15]
+      - [n11, n16]
+  subnet: "172.31.13.0/24"
+  ip_start: 10
+
+netem:
+  enabled: true
+  default_policy:
+    delay_ms: [8, 28]
+    jitter_ms: [1, 7]
+    loss_pct: [0, 2]
+  mutation:
+    interval_secs: { min: 25, max: 45 }
+    fraction: 0.35
+    policies:
+      normal:
+        delay_ms: [8, 22]
+        loss_pct: [0, 1]
+      degraded:
+        delay_ms: [60, 130]
+        jitter_ms: [8, 24]
+        loss_pct: [3, 8]
+
+link_flaps:
+  enabled: true
+  interval_secs: { min: 28, max: 50 }
+  max_down_links: 2
+  down_duration_secs: { min: 10, max: 22 }
+  protect_connectivity: true
+
+traffic:
+  enabled: true
+  max_concurrent: 7
+  interval_secs: { min: 5, max: 16 }
+  duration_secs: { min: 5, max: 24 }
+  parallel_streams: 3
+
+peer_churn:
+  enabled: true
+  interval_secs: { min: 10, max: 15 }
+  ephemeral_fraction: 0.2
+
+bandwidth:
+  enabled: true
+  tiers_mbps: [5, 20, 100]
+
+logging:
+  rust_log: "debug"
+  output_dir: "./sim-results"
+
+fips_overrides:
+  node:
+    cache:
+      coord_ttl_secs: 10
+

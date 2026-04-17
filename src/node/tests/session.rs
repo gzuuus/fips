@@ -1,12 +1,13 @@
 //! End-to-end session establishment tests.
 
 use super::*;
+use crate::{BloomFilter, LookupResponse};
 use crate::node::session::EndToEndState;
 use crate::node::tests::spanning_tree::{
     TestNode, cleanup_nodes, generate_random_edges, process_available_packets, run_tree_test,
     run_tree_test_with_mtus, verify_tree_convergence,
 };
-use crate::protocol::{SessionAck, SessionDatagram};
+use crate::protocol::{CoordsRequired, PathBroken, SessionAck, SessionDatagram};
 
 /// Populate all nodes' coordinate caches with each other's coords.
 ///
@@ -933,6 +934,572 @@ fn build_ipv6_packet(
     // Payload
     packet[40..].copy_from_slice(payload);
     packet
+}
+
+fn test_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+async fn setup_identity_gated_recovery_chain(
+) -> (Vec<TestNode>, NodeAddr, NodeAddr, NodeAddr, secp256k1::PublicKey) {
+    let edges = vec![(0, 1), (1, 2)];
+    let mut nodes = run_tree_test(3, &edges, false).await;
+    verify_tree_convergence(&nodes);
+    populate_all_coord_caches(&mut nodes);
+
+    let node0_addr = *nodes[0].node.node_addr();
+    let node1_addr = *nodes[1].node.node_addr();
+    let node2_addr = *nodes[2].node.node_addr();
+    let node2_pubkey = nodes[2].node.identity().pubkey_full();
+
+    nodes[0].node.register_identity(node2_addr, node2_pubkey);
+    nodes[0]
+        .node
+        .initiate_session(node2_addr, node2_pubkey)
+        .await
+        .unwrap();
+    drain_to_quiescence(&mut nodes).await;
+
+    assert!(
+        nodes[0]
+            .node
+            .get_session(&node2_addr)
+            .unwrap()
+            .state()
+            .is_established(),
+        "Session source→destination should be established before recovery tests"
+    );
+
+    (nodes, node0_addr, node1_addr, node2_addr, node2_pubkey)
+}
+
+#[tokio::test]
+async fn test_coords_required_recovery_depends_on_identity_cache() {
+    let (mut cached_nodes, _source_addr, transit_addr, dest_addr, _dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    assert!(cached_nodes[0].node.has_cached_identity(&dest_addr));
+    assert_eq!(cached_nodes[0].node.pending_lookup_count(), 0);
+    cached_nodes[0]
+        .node
+        .get_session_mut(&dest_addr)
+        .unwrap()
+        .set_coords_warmup_remaining(0);
+
+    let coords_required = CoordsRequired::new(dest_addr, transit_addr).encode();
+    cached_nodes[0]
+        .node
+        .handle_session_payload(&transit_addr, &coords_required, 1280, false)
+        .await;
+
+    assert_eq!(
+        cached_nodes[0].node.pending_lookup_count(),
+        1,
+        "CoordsRequired should trigger discovery when identity is cached"
+    );
+    assert_eq!(
+        cached_nodes[0]
+            .node
+            .get_session(&dest_addr)
+            .unwrap()
+            .coords_warmup_remaining(),
+        cached_nodes[0].node.config.node.session.coords_warmup_packets,
+        "CoordsRequired should reset warmup packets after recovery"
+    );
+
+    cleanup_nodes(&mut cached_nodes).await;
+
+    let (mut uncached_nodes, _source_addr, transit_addr, dest_addr, _dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    uncached_nodes[0].node.identity_cache.clear();
+    assert!(!uncached_nodes[0].node.has_cached_identity(&dest_addr));
+    assert_eq!(uncached_nodes[0].node.pending_lookup_count(), 0);
+    uncached_nodes[0]
+        .node
+        .get_session_mut(&dest_addr)
+        .unwrap()
+        .set_coords_warmup_remaining(0);
+
+    let coords_required = CoordsRequired::new(dest_addr, transit_addr).encode();
+    uncached_nodes[0]
+        .node
+        .handle_session_payload(&transit_addr, &coords_required, 1280, false)
+        .await;
+
+    assert_eq!(
+        uncached_nodes[0].node.pending_lookup_count(),
+        0,
+        "CoordsRequired should skip discovery when identity is absent"
+    );
+    assert_eq!(
+        uncached_nodes[0]
+            .node
+            .get_session(&dest_addr)
+            .unwrap()
+            .coords_warmup_remaining(),
+        uncached_nodes[0].node.config.node.session.coords_warmup_packets,
+        "CoordsRequired should still reset warmup packets without identity cache"
+    );
+
+    cleanup_nodes(&mut uncached_nodes).await;
+}
+
+#[tokio::test]
+async fn test_path_broken_recovery_depends_on_identity_cache() {
+    let (mut cached_nodes, _source_addr, transit_addr, dest_addr, _dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    let now_ms = test_now_ms();
+    let dest_coords = cached_nodes[2].node.tree_state().my_coords().clone();
+    cached_nodes[0]
+        .node
+        .coord_cache_mut()
+        .insert(dest_addr, dest_coords.clone(), now_ms);
+    assert!(
+        cached_nodes[0].node.coord_cache().get(&dest_addr, now_ms).is_some(),
+        "Destination coords should be cached before PathBroken"
+    );
+    cached_nodes[0]
+        .node
+        .get_session_mut(&dest_addr)
+        .unwrap()
+        .set_coords_warmup_remaining(0);
+
+    let path_broken = PathBroken::new(dest_addr, transit_addr)
+        .with_last_coords(dest_coords.clone())
+        .encode();
+    cached_nodes[0]
+        .node
+        .handle_session_payload(&transit_addr, &path_broken, 1280, false)
+        .await;
+
+    assert!(
+        cached_nodes[0]
+            .node
+            .coord_cache()
+            .get(&dest_addr, test_now_ms())
+            .is_none(),
+        "PathBroken should invalidate cached coordinates"
+    );
+    assert_eq!(
+        cached_nodes[0].node.pending_lookup_count(),
+        1,
+        "PathBroken should trigger rediscovery when identity is cached"
+    );
+    assert_eq!(
+        cached_nodes[0]
+            .node
+            .get_session(&dest_addr)
+            .unwrap()
+            .coords_warmup_remaining(),
+        cached_nodes[0].node.config.node.session.coords_warmup_packets,
+        "PathBroken should reset warmup packets after recovery"
+    );
+
+    cleanup_nodes(&mut cached_nodes).await;
+
+    let (mut uncached_nodes, _source_addr, transit_addr, dest_addr, _dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    let now_ms = test_now_ms();
+    let dest_coords = uncached_nodes[2].node.tree_state().my_coords().clone();
+    uncached_nodes[0]
+        .node
+        .coord_cache_mut()
+        .insert(dest_addr, dest_coords.clone(), now_ms);
+    uncached_nodes[0].node.identity_cache.clear();
+    assert!(!uncached_nodes[0].node.has_cached_identity(&dest_addr));
+    uncached_nodes[0]
+        .node
+        .get_session_mut(&dest_addr)
+        .unwrap()
+        .set_coords_warmup_remaining(0);
+
+    let path_broken = PathBroken::new(dest_addr, transit_addr)
+        .with_last_coords(dest_coords)
+        .encode();
+    uncached_nodes[0]
+        .node
+        .handle_session_payload(&transit_addr, &path_broken, 1280, false)
+        .await;
+
+    assert!(
+        uncached_nodes[0]
+            .node
+            .coord_cache()
+            .get(&dest_addr, test_now_ms())
+            .is_none(),
+        "PathBroken should invalidate cached coordinates even without identity"
+    );
+    assert_eq!(
+        uncached_nodes[0].node.pending_lookup_count(),
+        0,
+        "PathBroken should skip rediscovery when identity is absent"
+    );
+    assert_eq!(
+        uncached_nodes[0]
+            .node
+            .get_session(&dest_addr)
+            .unwrap()
+            .coords_warmup_remaining(),
+        uncached_nodes[0].node.config.node.session.coords_warmup_packets,
+        "PathBroken should still reset warmup packets without identity cache"
+    );
+
+    cleanup_nodes(&mut uncached_nodes).await;
+}
+
+#[tokio::test]
+async fn test_bloom_suppression_then_path_broken_drives_identity_gated_discovery_outcomes() {
+    let (mut cached_nodes, source_addr, transit_addr, dest_addr, dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    let now_ms = test_now_ms();
+    let source_dest_hop_before = cached_nodes[0]
+        .node
+        .find_next_hop(&dest_addr)
+        .map(|peer| *peer.node_addr());
+    let advertised_before: Vec<NodeAddr> = cached_nodes[0]
+        .node
+        .destination_in_filters(&dest_addr)
+        .into_iter()
+        .map(|peer| *peer.node_addr())
+        .collect();
+    assert!(
+        advertised_before.contains(&transit_addr),
+        "baseline bloom state should advertise the destination through the transit peer"
+    );
+    assert_eq!(
+        source_dest_hop_before,
+        Some(transit_addr),
+        "baseline routing should select the transit peer before suppression"
+    );
+
+    let transit_peer = cached_nodes[0].node.get_peer_mut(&transit_addr).unwrap();
+    transit_peer.update_filter(BloomFilter::new(), 999, now_ms + 1);
+
+    let advertised_after: Vec<NodeAddr> = cached_nodes[0]
+        .node
+        .destination_in_filters(&dest_addr)
+        .into_iter()
+        .map(|peer| *peer.node_addr())
+        .collect();
+    assert!(
+        advertised_after.is_empty(),
+        "bloom suppression should remove the transit peer from advertised reachability"
+    );
+    let source_dest_hop_after = cached_nodes[0]
+        .node
+        .find_next_hop(&dest_addr)
+        .map(|peer| *peer.node_addr());
+    assert_eq!(
+        source_dest_hop_after,
+        Some(transit_addr),
+        "tree fallback should preserve a route even after bloom suppression"
+    );
+
+    cached_nodes[0]
+        .node
+        .get_session_mut(&dest_addr)
+        .unwrap()
+        .set_coords_warmup_remaining(0);
+    let cached_stats_before = cached_nodes[0].node.stats().snapshot();
+
+    let path_broken = PathBroken::new(dest_addr, transit_addr)
+        .with_last_coords(cached_nodes[2].node.tree_state().my_coords().clone())
+        .encode();
+    cached_nodes[0]
+        .node
+        .handle_session_payload(&transit_addr, &path_broken, 1280, false)
+        .await;
+
+    let cached_stats_after_error = cached_nodes[0].node.stats().snapshot();
+    assert_eq!(
+        cached_stats_after_error.errors.path_broken,
+        cached_stats_before.errors.path_broken + 1,
+        "PathBroken should be counted in error stats for the cached-identity branch"
+    );
+    assert!(
+        cached_nodes[0]
+            .node
+            .coord_cache()
+            .get(&dest_addr, test_now_ms())
+            .is_none(),
+        "PathBroken should invalidate cached coordinates after the bloom-steered path fails"
+    );
+    assert_eq!(
+        cached_nodes[0].node.pending_lookup_count(),
+        0,
+        "post-suppression rediscovery should fail fast because no peer still advertises the destination"
+    );
+
+    let cached_discovery_after_error = cached_nodes[0].node.stats().discovery.snapshot();
+    assert_eq!(
+        cached_discovery_after_error.req_initiated,
+        0,
+        "with all bloom advertisements suppressed, rediscovery should stop before request initiation"
+    );
+    assert_eq!(
+        cached_discovery_after_error.req_bloom_miss,
+        1,
+        "cached identity should still reach the discovery pre-check and observe a bloom-miss path"
+    );
+
+    cached_nodes[0].node.register_identity(dest_addr, dest_pubkey);
+    let repaired_coords = cached_nodes[2].node.tree_state().my_coords().clone();
+    let proof_data = LookupResponse::proof_bytes(0, &dest_addr, &repaired_coords);
+    let proof = cached_nodes[2].node.identity().sign(&proof_data);
+    let response = LookupResponse::new(0, dest_addr, repaired_coords.clone(), proof);
+    let response_payload = &response.encode()[1..];
+    cached_nodes[0]
+        .node
+        .handle_lookup_response(&transit_addr, response_payload)
+        .await;
+
+    let cached_discovery_after_response = cached_nodes[0].node.stats().discovery.snapshot();
+    assert_eq!(
+        cached_discovery_after_response.resp_accepted,
+        1,
+        "the cached branch should accept the synthetic repair response as the lookup originator"
+    );
+    assert_eq!(
+        cached_nodes[0].node.pending_lookup_count(),
+        0,
+        "accepting the repair response should not leave any lookup pending"
+    );
+    assert!(
+        cached_nodes[0]
+            .node
+            .coord_cache()
+            .get(&dest_addr, test_now_ms())
+            .is_some(),
+        "accepting the repair response should repopulate destination coordinates"
+    );
+
+    cleanup_nodes(&mut cached_nodes).await;
+
+    let (mut uncached_nodes, _source_addr, transit_addr, dest_addr, _dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    let now_ms = test_now_ms();
+    let uncached_baseline = uncached_nodes[0]
+        .node
+        .find_next_hop(&dest_addr)
+        .map(|peer| *peer.node_addr());
+    assert_eq!(
+        uncached_baseline,
+        Some(transit_addr),
+        "the uncached branch should start from the same transit route before suppression"
+    );
+
+    let transit_peer = uncached_nodes[0].node.get_peer_mut(&transit_addr).unwrap();
+    transit_peer.update_filter(BloomFilter::new(), 999, now_ms + 1);
+    uncached_nodes[0].node.identity_cache.clear();
+
+    let uncached_advertised_after: Vec<NodeAddr> = uncached_nodes[0]
+        .node
+        .destination_in_filters(&dest_addr)
+        .into_iter()
+        .map(|peer| *peer.node_addr())
+        .collect();
+    assert!(
+        uncached_advertised_after.is_empty(),
+        "bloom suppression should also erase advertised reachability in the uncached branch"
+    );
+    let uncached_hop_after = uncached_nodes[0]
+        .node
+        .find_next_hop(&dest_addr)
+        .map(|peer| *peer.node_addr());
+    assert_eq!(
+        uncached_hop_after,
+        Some(transit_addr),
+        "tree fallback should still preserve routing in the uncached branch"
+    );
+
+    uncached_nodes[0]
+        .node
+        .get_session_mut(&dest_addr)
+        .unwrap()
+        .set_coords_warmup_remaining(0);
+    let uncached_stats_before = uncached_nodes[0].node.stats().snapshot();
+
+    let path_broken = PathBroken::new(dest_addr, transit_addr)
+        .with_last_coords(uncached_nodes[2].node.tree_state().my_coords().clone())
+        .encode();
+    uncached_nodes[0]
+        .node
+        .handle_session_payload(&transit_addr, &path_broken, 1280, false)
+        .await;
+
+    let uncached_stats_after = uncached_nodes[0].node.stats().snapshot();
+    assert_eq!(
+        uncached_stats_after.errors.path_broken,
+        uncached_stats_before.errors.path_broken + 1,
+        "PathBroken should be counted in error stats for the uncached branch too"
+    );
+    assert!(
+        uncached_nodes[0]
+            .node
+            .coord_cache()
+            .get(&dest_addr, test_now_ms())
+            .is_none(),
+        "uncached branch should also lose destination coordinates after PathBroken"
+    );
+    assert_eq!(
+        uncached_nodes[0].node.pending_lookup_count(),
+        0,
+        "without identity cache, the same chained failure should not trigger rediscovery"
+    );
+
+    let uncached_discovery_after = uncached_nodes[0].node.stats().discovery.snapshot();
+    assert_eq!(
+        uncached_discovery_after.req_initiated,
+        0,
+        "without identity cache, no discovery lookup should be initiated"
+    );
+    assert_eq!(
+        uncached_discovery_after.req_bloom_miss,
+        0,
+        "without identity cache, recovery should stop before the suppressed bloom miss is observed in discovery"
+    );
+    assert_eq!(
+        uncached_nodes[0]
+            .node
+            .get_session(&dest_addr)
+            .unwrap()
+            .coords_warmup_remaining(),
+        uncached_nodes[0].node.config.node.session.coords_warmup_packets,
+        "the uncached branch should still reset warmup packets after the chained failure"
+    );
+
+    let _ = source_addr;
+    cleanup_nodes(&mut uncached_nodes).await;
+}
+
+#[tokio::test]
+async fn test_repeated_path_broken_metrics_split_discovery_visible_and_silent_failures() {
+    let (mut cached_nodes, _source_addr, transit_addr, dest_addr, _dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    let now_ms = test_now_ms();
+    let transit_peer = cached_nodes[0].node.get_peer_mut(&transit_addr).unwrap();
+    transit_peer.update_filter(BloomFilter::new(), 1_000, now_ms + 1);
+
+    let cached_stats_before = cached_nodes[0].node.stats().snapshot();
+
+    for _ in 0..3 {
+        let path_broken = PathBroken::new(dest_addr, transit_addr)
+            .with_last_coords(cached_nodes[2].node.tree_state().my_coords().clone())
+            .encode();
+        cached_nodes[0]
+            .node
+            .handle_session_payload(&transit_addr, &path_broken, 1280, false)
+            .await;
+    }
+
+    let cached_stats_after = cached_nodes[0].node.stats().snapshot();
+    assert_eq!(
+        cached_stats_after.errors.path_broken,
+        cached_stats_before.errors.path_broken + 3,
+        "cached-identity branch should count every injected PathBroken"
+    );
+
+    let cached_discovery_delta = cached_stats_after.discovery.req_bloom_miss
+        - cached_stats_before.discovery.req_bloom_miss;
+    let cached_initiated_delta = cached_stats_after.discovery.req_initiated
+        - cached_stats_before.discovery.req_initiated;
+    let cached_dedup_delta = cached_stats_after.discovery.req_deduplicated
+        - cached_stats_before.discovery.req_deduplicated;
+    let cached_backoff_delta = cached_stats_after.discovery.req_backoff_suppressed
+        - cached_stats_before.discovery.req_backoff_suppressed;
+
+    assert_eq!(
+        cached_discovery_delta, 1,
+        "cached identity should make the first repeated failure discovery-visible before backoff engages"
+    );
+    assert_eq!(
+        cached_initiated_delta, 0,
+        "suppressed advertisements should prevent lookup initiation across all repeated cached failures"
+    );
+    assert_eq!(
+        cached_dedup_delta, 0,
+        "bloom-miss fast failure should not create in-flight lookups that later deduplicate"
+    );
+    assert_eq!(
+        cached_backoff_delta, 2,
+        "after the first bloom-miss failure, repeated cached failures should be absorbed by discovery backoff"
+    );
+    assert_eq!(
+        cached_nodes[0].node.pending_lookup_count(),
+        0,
+        "cached repeated failures should remain visible only via counters, not pending lookup state"
+    );
+
+    cleanup_nodes(&mut cached_nodes).await;
+
+    let (mut uncached_nodes, _source_addr, transit_addr, dest_addr, _dest_pubkey) =
+        setup_identity_gated_recovery_chain().await;
+
+    let now_ms = test_now_ms();
+    let transit_peer = uncached_nodes[0].node.get_peer_mut(&transit_addr).unwrap();
+    transit_peer.update_filter(BloomFilter::new(), 1_000, now_ms + 1);
+    uncached_nodes[0].node.identity_cache.clear();
+
+    let uncached_stats_before = uncached_nodes[0].node.stats().snapshot();
+
+    for _ in 0..3 {
+        let path_broken = PathBroken::new(dest_addr, transit_addr)
+            .with_last_coords(uncached_nodes[2].node.tree_state().my_coords().clone())
+            .encode();
+        uncached_nodes[0]
+            .node
+            .handle_session_payload(&transit_addr, &path_broken, 1280, false)
+            .await;
+    }
+
+    let uncached_stats_after = uncached_nodes[0].node.stats().snapshot();
+    assert_eq!(
+        uncached_stats_after.errors.path_broken,
+        uncached_stats_before.errors.path_broken + 3,
+        "uncached branch should also count every injected PathBroken"
+    );
+
+    let uncached_discovery_delta = uncached_stats_after.discovery.req_bloom_miss
+        - uncached_stats_before.discovery.req_bloom_miss;
+    let uncached_initiated_delta = uncached_stats_after.discovery.req_initiated
+        - uncached_stats_before.discovery.req_initiated;
+    let uncached_dedup_delta = uncached_stats_after.discovery.req_deduplicated
+        - uncached_stats_before.discovery.req_deduplicated;
+    let uncached_backoff_delta = uncached_stats_after.discovery.req_backoff_suppressed
+        - uncached_stats_before.discovery.req_backoff_suppressed;
+
+    assert_eq!(
+        uncached_discovery_delta, 0,
+        "without cached identity, repeated failures should stay discovery-silent despite identical bloom suppression"
+    );
+    assert_eq!(
+        uncached_initiated_delta, 0,
+        "without cached identity, no lookup should be initiated on repeated failures"
+    );
+    assert_eq!(
+        uncached_dedup_delta, 0,
+        "without cached identity, there should be no deduplication because discovery never starts"
+    );
+    assert_eq!(
+        uncached_backoff_delta, 0,
+        "without cached identity, discovery backoff should remain untouched because lookup logic never runs"
+    );
+    assert_eq!(
+        uncached_nodes[0].node.pending_lookup_count(),
+        0,
+        "uncached repeated failures should leave no pending lookup state"
+    );
+
+    cleanup_nodes(&mut uncached_nodes).await;
 }
 
 #[test]

@@ -1,0 +1,87 @@
+# Multi-size clean-H6 baseline: 16-node clustered tree.
+#
+# Goal:
+# - Extend the clean suppression-dominated family to a deeper topology while
+#   keeping stressors aligned with the 12-node baseline.
+# - Keep the coalition concentrated around one major branch plus one outer leaf
+#   so the family stays comparable with earlier clustered-placement studies.
+# - Recommended analysis budgets for this size: 1/3/5 observers
+#   (~6.3% / 18.8% / 31.3%).
+
+scenario:
+  name: "placement-clustered-h6-suppression-16"
+  seed: 161
+  duration_secs: 300
+
+topology:
+  algorithm: explicit
+  num_nodes: 16
+  default_transport: udp
+  params:
+    adjacency:
+      - [n01, n02]
+      - [n01, n03]
+      - [n01, n04]
+      - [n02, n05]
+      - [n02, n06]
+      - [n02, n07]
+      - [n03, n08]
+      - [n03, n09]
+      - [n03, n10]
+      - [n04, n11]
+      - [n04, n12]
+      - [n04, n13]
+      - [n05, n14]
+      - [n06, n15]
+      - [n11, n16]
+  subnet: "172.31.21.0/24"
+  ip_start: 10
+
+netem:
+  enabled: true
+  default_policy:
+    delay_ms: [8, 25]
+    jitter_ms: [1, 6]
+    loss_pct: [0, 2]
+  mutation:
+    interval_secs: { min: 18, max: 30 }
+    fraction: 0.42
+    policies:
+      normal:
+        delay_ms: [8, 20]
+        loss_pct: [0, 1]
+      degraded:
+        delay_ms: [55, 110]
+        jitter_ms: [6, 18]
+        loss_pct: [2, 6]
+
+link_flaps:
+  enabled: false
+
+traffic:
+  enabled: true
+  max_concurrent: 7
+  interval_secs: { min: 4, max: 11 }
+  duration_secs: { min: 6, max: 22 }
+  parallel_streams: 4
+
+peer_churn:
+  enabled: true
+  interval_secs: { min: 7, max: 11 }
+  ephemeral_fraction: 0.35
+
+node_churn:
+  enabled: false
+
+bandwidth:
+  enabled: true
+  tiers_mbps: [5, 20, 100]
+
+logging:
+  rust_log: "debug"
+  output_dir: "./sim-results"
+
+fips_overrides:
+  node:
+    cache:
+      coord_ttl_secs: 10

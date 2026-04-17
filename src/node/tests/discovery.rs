@@ -164,6 +164,115 @@ async fn test_response_transit_needs_recent_request() {
     assert!(!node.coord_cache().contains(&target, now_ms2));
 }
 
+#[tokio::test]
+async fn test_response_reverse_path_ownership_overrides_originator_acceptance() {
+    let mut node = make_node();
+    let response_from = make_node_addr(0xAA);
+    let reverse_path_peer = make_node_addr(0xDD);
+
+    let target_identity = Identity::generate();
+    let target = *target_identity.node_addr();
+    let root = make_node_addr(0xF0);
+    let coords = TreeCoordinate::from_addrs(vec![target, root]).unwrap();
+
+    node.register_identity(target, target_identity.pubkey_full());
+
+    let proof_data = LookupResponse::proof_bytes(710, &target, &coords);
+    let proof = target_identity.sign(&proof_data);
+    let response = LookupResponse::new(710, target, coords.clone(), proof);
+    let payload = &response.encode()[1..];
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    node.recent_requests
+        .insert(710, RecentRequest::new(reverse_path_peer, now_ms));
+
+    node.handle_lookup_response(&response_from, payload).await;
+
+    let stats = node.stats().discovery.snapshot();
+    let now_ms2 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    assert_eq!(
+        stats.resp_forwarded, 1,
+        "recent_requests ownership should force transit forwarding semantics"
+    );
+    assert_eq!(
+        stats.resp_accepted, 0,
+        "a node with a matching recent_requests entry must not accept the response as originator"
+    );
+    assert!(
+        !node.coord_cache().contains(&target, now_ms2),
+        "reverse-path ownership should prevent local route caching"
+    );
+    assert!(
+        node.recent_requests
+            .get(&710)
+            .map(|recent| recent.response_forwarded)
+            .unwrap_or(false),
+        "reverse-path ownership should mark the response as already forwarded"
+    );
+}
+
+#[tokio::test]
+async fn test_duplicate_lookup_response_is_dropped_after_first_reverse_path_forward() {
+    let mut node = make_node();
+    let response_from = make_node_addr(0xAA);
+    let reverse_path_peer = make_node_addr(0xDD);
+    let target = make_node_addr(0xBB);
+    let root = make_node_addr(0xF0);
+    let coords = TreeCoordinate::from_addrs(vec![target, root]).unwrap();
+
+    let signing_identity = Identity::generate();
+    let proof_data = LookupResponse::proof_bytes(711, &target, &coords);
+    let proof = signing_identity.sign(&proof_data);
+    let response = LookupResponse::new(711, target, coords, proof);
+    let payload = &response.encode()[1..];
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    node.recent_requests
+        .insert(711, RecentRequest::new(reverse_path_peer, now_ms));
+
+    node.handle_lookup_response(&response_from, payload).await;
+    let after_first = node.stats().discovery.snapshot();
+    assert_eq!(
+        after_first.resp_forwarded, 1,
+        "first response should be forwarded along the owned reverse path"
+    );
+
+    node.handle_lookup_response(&response_from, payload).await;
+    let after_second = node.stats().discovery.snapshot();
+
+    assert_eq!(
+        after_second.resp_received, 2,
+        "both response arrivals should be counted"
+    );
+    assert_eq!(
+        after_second.resp_forwarded, 1,
+        "duplicate response must be dropped after the first reverse-path forward"
+    );
+    assert_eq!(
+        after_second.resp_accepted, 0,
+        "transit duplicate handling should never fall through to originator acceptance"
+    );
+    assert!(
+        node.recent_requests
+            .get(&711)
+            .map(|recent| recent.response_forwarded)
+            .unwrap_or(false),
+        "duplicate handling should preserve the forwarded marker on the winning reverse-path entry"
+    );
+}
+
 // ============================================================================
 // Unit Tests — LookupResponse Proof Verification
 // ============================================================================
@@ -512,6 +621,97 @@ async fn test_request_dedup_convergent_paths() {
     // depending on filter state, so we only assert the target received it.
 
     cleanup_nodes(&mut nodes).await;
+}
+
+#[tokio::test]
+async fn test_convergent_request_race_sets_reverse_path_owner_and_suppresses_losing_response() {
+    let mut node = make_node();
+    let winning_branch = make_node_addr(0xA1);
+    let losing_branch = make_node_addr(0xB2);
+    let response_from = make_node_addr(0xC3);
+    let origin = make_node_addr(0xD4);
+
+    let target_identity = Identity::generate();
+    let target = *target_identity.node_addr();
+    let origin_coords = TreeCoordinate::from_addrs(vec![origin, make_node_addr(0xF0)]).unwrap();
+
+    let request = LookupRequest::new(712, target, origin, origin_coords, 4, 0);
+    let request_payload = &request.encode()[1..];
+
+    node.handle_lookup_request(&winning_branch, request_payload).await;
+    node.handle_lookup_request(&losing_branch, request_payload).await;
+
+    let after_requests = node.stats().discovery.snapshot();
+    let recent = node
+        .recent_requests
+        .get(&712)
+        .expect("first convergent request arrival should claim reverse-path ownership");
+
+    assert_eq!(
+        recent.from_peer, winning_branch,
+        "the first convergent branch should win reverse-path ownership"
+    );
+    assert_eq!(
+        after_requests.req_received, 2,
+        "both convergent request arrivals should be counted"
+    );
+    assert_eq!(
+        after_requests.req_forwarded, 1,
+        "only the first convergent request arrival should be forwarded"
+    );
+    assert_eq!(
+        after_requests.req_duplicate, 1,
+        "the losing convergent branch should be deduplicated"
+    );
+
+    let target_coords = TreeCoordinate::from_addrs(vec![target, make_node_addr(0xF0)]).unwrap();
+    let proof_data = LookupResponse::proof_bytes(712, &target, &target_coords);
+    let proof = target_identity.sign(&proof_data);
+    let response = LookupResponse::new(712, target, target_coords.clone(), proof);
+    let response_payload = &response.encode()[1..];
+
+    node.handle_lookup_response(&response_from, response_payload).await;
+    let after_first_response = node.stats().discovery.snapshot();
+
+    assert_eq!(
+        after_first_response.resp_received, 1,
+        "the winning-branch response arrival should be counted"
+    );
+    assert_eq!(
+        after_first_response.resp_forwarded, 1,
+        "the convergent request winner should own reverse-path forwarding"
+    );
+    assert_eq!(
+        after_first_response.resp_accepted, 0,
+        "reverse-path ownership should keep the node in transit mode rather than originator acceptance"
+    );
+    assert!(
+        !node.coord_cache().contains(&target, Node::now_ms()),
+        "transit ownership should prevent local coord-cache insertion"
+    );
+    assert!(
+        node.recent_requests
+            .get(&712)
+            .map(|recent| recent.response_forwarded)
+            .unwrap_or(false),
+        "the winning reverse-path entry should be marked as already forwarded"
+    );
+
+    node.handle_lookup_response(&losing_branch, response_payload).await;
+    let after_second_response = node.stats().discovery.snapshot();
+
+    assert_eq!(
+        after_second_response.resp_received, 2,
+        "the losing-branch duplicate response arrival should also be counted"
+    );
+    assert_eq!(
+        after_second_response.resp_forwarded, 1,
+        "the losing branch's duplicate response should be suppressed after the winner forwards"
+    );
+    assert_eq!(
+        after_second_response.resp_accepted, 0,
+        "duplicate suppression should not fall through into originator acceptance"
+    );
 }
 
 // ============================================================================

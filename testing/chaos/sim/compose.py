@@ -45,7 +45,7 @@ services:
 {% for node in nodes %}
   {{ node.node_id }}:
     <<: *fips-common
-    container_name: fips-node-{{ node.node_id }}
+    container_name: {{ container_prefix }}-{{ node.node_id }}
     hostname: {{ node.node_id }}
     volumes:
       - ./{{ node.node_id }}.yaml:/etc/fips/fips.yaml:ro
@@ -79,6 +79,7 @@ def generate_compose(
         rust_log=scenario.logging.rust_log,
         image=FIPS_SIM_IMAGE,
         nodes=nodes,
+        container_prefix=f"fips-node-{topology.mesh_name}",
         resolv_conf=resolv_conf,
     )
 

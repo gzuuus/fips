@@ -13,12 +13,12 @@ scenario:
   duration_secs: 600
 
 topology:
-  num_nodes: 50
+  num_nodes: 20
   algorithm: random_geometric
   params:
-    radius: 0.20
+    radius: 0.35
   ensure_connected: true
-  subnet: "172.20.0.0/16"
+  subnet: "172.25.0.0/16"
   ip_start: 10
   transport_mix:
     udp: 0.8

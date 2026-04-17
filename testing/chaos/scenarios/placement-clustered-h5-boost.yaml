@@ -1,0 +1,85 @@
+# Focused H5 strengthening run: try to improve reconstruction, not just disturbance.
+#
+# Design:
+# - Keep the strongest current 12-node clustered topology and coalition geometry.
+# - Increase link-failure and mutation pressure moderately, but avoid node churn so the
+#   tree does not fragment as aggressively as in the broader recovery-amplified run.
+# - Goal: induce more repair episodes while preserving enough structural continuity for
+#   better edge/subtree reconstruction than the plain clustered baseline.
+# - Intended coalition nodes: n04, n05, n06.
+
+scenario:
+  name: "placement-clustered-h5-boost"
+  seed: 131
+  duration_secs: 300
+
+topology:
+  algorithm: explicit
+  num_nodes: 12
+  default_transport: udp
+  params:
+    adjacency:
+      - [n01, n02]
+      - [n01, n03]
+      - [n01, n10]
+      - [n02, n04]
+      - [n02, n05]
+      - [n02, n06]
+      - [n03, n07]
+      - [n07, n08]
+      - [n08, n09]
+      - [n10, n11]
+      - [n10, n12]
+  subnet: "172.31.15.0/24"
+  ip_start: 10
+
+netem:
+  enabled: true
+  default_policy:
+    delay_ms: [8, 25]
+    jitter_ms: [1, 6]
+    loss_pct: [0, 2]
+  mutation:
+    interval_secs: { min: 20, max: 34 }
+    fraction: 0.40
+    policies:
+      normal:
+        delay_ms: [8, 20]
+        loss_pct: [0, 1]
+      degraded:
+        delay_ms: [65, 130]
+        jitter_ms: [8, 22]
+        loss_pct: [3, 9]
+
+link_flaps:
+  enabled: true
+  interval_secs: { min: 20, max: 36 }
+  max_down_links: 2
+  down_duration_secs: { min: 14, max: 24 }
+  protect_connectivity: true
+
+traffic:
+  enabled: true
+  max_concurrent: 7
+  interval_secs: { min: 4, max: 12 }
+  duration_secs: { min: 6, max: 24 }
+  parallel_streams: 4
+
+peer_churn:
+  enabled: true
+  interval_secs: { min: 8, max: 13 }
+  ephemeral_fraction: 0.30
+
+bandwidth:
+  enabled: true
+  tiers_mbps: [5, 20, 100]
+
+logging:
+  rust_log: "debug"
+  output_dir: "./sim-results"
+
+fips_overrides:
+  node:
+    cache:
+      coord_ttl_secs: 10
+

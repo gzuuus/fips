@@ -17,7 +17,14 @@ from .config_gen import write_configs
 from .control import snapshot_all_congestion, snapshot_all_mmp, snapshot_all_trees
 from .docker_exec import docker_compose
 from .links import LinkManager
-from .logs import AnalysisResult, analyze_logs, collect_logs, write_sim_metadata
+from .logs import (
+    AnalysisResult,
+    analyze_logs,
+    collect_logs,
+    write_per_node_analysis,
+    write_sim_metadata,
+)
+from .scoring import write_score_report
 from .netem import NetemManager
 from .nodes import NodeManager
 from .peer_churn import PeerChurnManager
@@ -126,10 +133,7 @@ class SimRunner:
             log.info("  %s: peers=%s", nid, ",".join(peers))
 
         # 2. Generate configs
-        docker_network_dir = os.path.join(os.path.dirname(__file__), "..")
-        config_dir = os.path.normpath(
-            os.path.join(docker_network_dir, "generated-configs", "sim")
-        )
+        config_dir = os.path.join(self.output_dir, "generated-configs")
         # Select ephemeral identity nodes (if peer churn enabled)
         self._ephemeral_nodes: set[str] = set()
         if s.peer_churn.enabled and s.peer_churn.ephemeral_fraction > 0:
@@ -364,6 +368,7 @@ class SimRunner:
             analysis_path = os.path.join(self.output_dir, "analysis.txt")
             with open(analysis_path, "w") as f:
                 f.write(result.summary())
+            write_per_node_analysis(self.output_dir, logs)
             print(result.summary())
 
             # Write metadata
@@ -376,6 +381,12 @@ class SimRunner:
                 duration_secs=self.scenario.duration_secs,
                 topology=self.topology,
             )
+
+            # Score observer/coalition reconstruction potential from final artifacts.
+            try:
+                write_score_report(self.output_dir)
+            except Exception as e:
+                log.warning("Failed to write topology inference report: %s", e)
 
             # Clean up veth pairs
             if self.veth_mgr:

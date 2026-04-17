@@ -477,6 +477,158 @@ async fn test_routing_bloom_preferred_over_tree() {
         &peer2_addr,
         "Should pick peer with bloom filter hit"
     );
+
+    cleanup_nodes(&mut nodes).await;
+}
+
+#[test]
+fn test_routing_false_positive_bloom_attraction() {
+    let mut node = make_node();
+    let transport_id = TransportId::new(1);
+    let my_addr = *node.node_addr();
+
+    let link_id1 = LinkId::new(1);
+    let (conn1, id1) = make_completed_connection(&mut node, link_id1, transport_id, 1000);
+    let honest_peer_addr = *id1.node_addr();
+    node.add_connection(conn1).unwrap();
+    node.promote_connection(link_id1, id1, 2000).unwrap();
+
+    let link_id2 = LinkId::new(2);
+    let (conn2, id2) = make_completed_connection(&mut node, link_id2, transport_id, 1000);
+    let malicious_peer_addr = *id2.node_addr();
+    node.add_connection(conn2).unwrap();
+    node.promote_connection(link_id2, id2, 2000).unwrap();
+
+    let honest_peer_coords = TreeCoordinate::from_addrs(vec![honest_peer_addr, my_addr]).unwrap();
+    node.tree_state_mut().update_peer(
+        ParentDeclaration::new(honest_peer_addr, my_addr, 1, 1000),
+        honest_peer_coords,
+    );
+    let malicious_peer_coords =
+        TreeCoordinate::from_addrs(vec![malicious_peer_addr, honest_peer_addr, my_addr]).unwrap();
+    node.tree_state_mut().update_peer(
+        ParentDeclaration::new(malicious_peer_addr, honest_peer_addr, 2, 1000),
+        malicious_peer_coords,
+    );
+
+    let dest = make_node_addr(99);
+    let dest_coords =
+        TreeCoordinate::from_addrs(vec![dest, malicious_peer_addr, honest_peer_addr, my_addr])
+            .unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    node.coord_cache_mut().insert(dest, dest_coords, now_ms);
+
+    let honest_peer = node.get_peer_mut(&honest_peer_addr).unwrap();
+    let mut honest_filter = BloomFilter::new();
+    honest_filter.insert(&dest);
+    honest_peer.update_filter(honest_filter, 1, now_ms);
+
+    let baseline = node.find_next_hop(&dest);
+    assert!(baseline.is_some(), "Baseline route should exist via the honest bloom path");
+    assert_eq!(
+        baseline.unwrap().node_addr(),
+        &honest_peer_addr,
+        "Without forged bloom state, routing should follow the honest advertising peer"
+    );
+
+    let malicious_peer = node.get_peer_mut(&malicious_peer_addr).unwrap();
+    let mut forged_filter = BloomFilter::new();
+    forged_filter.insert(&dest);
+    malicious_peer.update_filter(forged_filter, 1, now_ms + 1);
+
+    let attracted = node.find_next_hop(&dest);
+    assert!(attracted.is_some(), "Forged bloom state should create a route");
+    assert_eq!(
+        attracted.unwrap().node_addr(),
+        &malicious_peer_addr,
+        "False-positive bloom membership should attract routing toward the malicious peer"
+    );
+}
+
+#[test]
+fn test_routing_false_negative_bloom_suppression() {
+    let mut node = make_node();
+    let transport_id = TransportId::new(1);
+    let my_addr = *node.node_addr();
+
+    let link_id1 = LinkId::new(1);
+    let (conn1, id1) = make_completed_connection(&mut node, link_id1, transport_id, 1000);
+    let honest_peer_addr = *id1.node_addr();
+    node.add_connection(conn1).unwrap();
+    node.promote_connection(link_id1, id1, 2000).unwrap();
+
+    let link_id2 = LinkId::new(2);
+    let (conn2, id2) = make_completed_connection(&mut node, link_id2, transport_id, 1000);
+    let transit_peer_addr = *id2.node_addr();
+    node.add_connection(conn2).unwrap();
+    node.promote_connection(link_id2, id2, 2000).unwrap();
+
+    let honest_peer_coords = TreeCoordinate::from_addrs(vec![honest_peer_addr, my_addr]).unwrap();
+    node.tree_state_mut().update_peer(
+        ParentDeclaration::new(honest_peer_addr, my_addr, 1, 1000),
+        honest_peer_coords,
+    );
+    let transit_coords = TreeCoordinate::from_addrs(vec![transit_peer_addr, honest_peer_addr, my_addr]).unwrap();
+    node.tree_state_mut().update_peer(
+        ParentDeclaration::new(transit_peer_addr, honest_peer_addr, 2, 1000),
+        transit_coords,
+    );
+
+    let dest = make_node_addr(99);
+    let dest_coords = TreeCoordinate::from_addrs(vec![dest, transit_peer_addr, honest_peer_addr, my_addr]).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    node.coord_cache_mut().insert(dest, dest_coords, now_ms);
+
+    let peer = node.get_peer_mut(&transit_peer_addr).unwrap();
+    let mut truthful_filter = BloomFilter::new();
+    truthful_filter.insert(&dest);
+    peer.update_filter(truthful_filter, 1, now_ms);
+
+    let advertised_before: Vec<NodeAddr> = node
+        .destination_in_filters(&dest)
+        .into_iter()
+        .map(|peer| *peer.node_addr())
+        .collect();
+    assert_eq!(
+        advertised_before,
+        vec![transit_peer_addr],
+        "Truthful filter state should advertise the destination only through the shortcut peer"
+    );
+
+    let baseline = node.find_next_hop(&dest);
+    assert!(baseline.is_some(), "Truthful bloom state should enable routing");
+    assert_eq!(
+        baseline.unwrap().node_addr(),
+        &transit_peer_addr,
+        "Truthful bloom state should select the shortcut peer advertising the destination"
+    );
+
+    let peer = node.get_peer_mut(&transit_peer_addr).unwrap();
+    peer.update_filter(BloomFilter::new(), 2, now_ms + 1);
+
+    let advertised_after: Vec<NodeAddr> = node
+        .destination_in_filters(&dest)
+        .into_iter()
+        .map(|peer| *peer.node_addr())
+        .collect();
+    assert!(
+        advertised_after.is_empty(),
+        "Removing the bloom entry should suppress the advertised shortcut entirely"
+    );
+
+    let suppressed = node.find_next_hop(&dest);
+    assert!(suppressed.is_some(), "Tree fallback should still provide a route");
+    assert_eq!(
+        suppressed.unwrap().node_addr(),
+        &transit_peer_addr,
+        "After bloom suppression, routing should persist only because greedy tree fallback still points at the same transit peer"
+    );
 }
 
 // === Multi-hop forwarding simulation ===
